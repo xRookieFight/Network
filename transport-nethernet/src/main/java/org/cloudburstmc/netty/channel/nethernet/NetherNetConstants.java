@@ -85,7 +85,7 @@ public class NetherNetConstants {
     public static final String UNRELIABLE_CHANNEL_LABEL = "UnreliableDataChannel";
 
     private static final byte[] KEY_BYTES;
-    /** The longest a discovery packet is declared, by clients and BDS alike: a signal's longest, behind its header. */
+    /** The longest a plain discovery packet or nested reliable payload declares. */
     private static final int MAX_DECLARED_DISCOVERY_LENGTH = 1172;
 
     static {
@@ -111,10 +111,22 @@ public class NetherNetConstants {
      * @throws Exception if encryption fails.
      */
     public static byte[] encryptDiscoveryPacket(ByteBuf packet) throws Exception {
+        return encryptDiscoveryPacket(packet, true);
+    }
+
+    /**
+     * Encrypts a discovery packet, optionally capping its outer length prefix.
+     * BDS caps plain packets but declares the full length of reliable packets.
+     *
+     * @param packet The ByteBuf containing the discovery packet to encrypt.
+     * @param capLength Whether to cap the outer length as for a plain packet.
+     * @return The encrypted byte array ready for transmission.
+     * @throws Exception if encryption fails.
+     */
+    public static byte[] encryptDiscoveryPacket(ByteBuf packet, boolean capLength) throws Exception {
         int len = packet.readableBytes() + 2;
         ByteBuf payload = Unpooled.buffer(len);
-        // Capped as clients and BDS declare it, with the whole packet following anyway
-        payload.writeShortLE(declaredDiscoveryLength(len));
+        payload.writeShortLE(capLength ? declaredDiscoveryLength(len) : len);
         payload.writeBytes(packet);
 
         byte[] payloadBytes = new byte[payload.readableBytes()];
@@ -142,8 +154,8 @@ public class NetherNetConstants {
     }
 
     /**
-     * Gives the length a discovery packet should declare for {@code length} bytes.
-     * It's capped, but that's fine since readers take the whole packet anyway.
+     * Gives the capped length a plain discovery packet or nested reliable payload should declare.
+     * The outer prefix of a reliable packet instead declares its full length.
      */
     public static int declaredDiscoveryLength(int length) {
         return Math.min(length, MAX_DECLARED_DISCOVERY_LENGTH);

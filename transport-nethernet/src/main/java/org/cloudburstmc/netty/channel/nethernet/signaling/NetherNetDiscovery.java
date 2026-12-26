@@ -202,7 +202,7 @@ public class NetherNetDiscovery extends SimpleChannelInboundHandler<DatagramPack
         buf.writeIntLE(Math.min(dataBytes.length, MAX_DECLARED_SIGNAL_LENGTH));
         buf.writeBytes(dataBytes);
 
-        // A physical Switch did not acknowledge an oversized wrapped CONNECTRESPONSE.
+        // Keep the proven plain fallback for long signals that may require IP fragmentation.
         if (dataBytes.length > MAX_DECLARED_SIGNAL_LENGTH || !reliablePeers.containsKey(targetNetworkId)) {
             sendPacket(buf, recipient);
             return;
@@ -235,7 +235,8 @@ public class NetherNetDiscovery extends SimpleChannelInboundHandler<DatagramPack
         buf.writeBytes(message);
         message.release();
 
-        byte[] datagram = encrypt(buf);
+        // BDS uses the actual outer length for reliable packets even when it exceeds 1172.
+        byte[] datagram = encrypt(buf, false);
         send(datagram, recipient);
 
         if (outgoing.size() >= MAX_OUTGOING) {
@@ -283,8 +284,12 @@ public class NetherNetDiscovery extends SimpleChannelInboundHandler<DatagramPack
      * Releases {@code packetData}, so don't touch it afterwards.
      */
     private static byte[] encrypt(ByteBuf packetData) {
+        return encrypt(packetData, true);
+    }
+
+    private static byte[] encrypt(ByteBuf packetData, boolean capLength) {
         try {
-            return NetherNetConstants.encryptDiscoveryPacket(packetData);
+            return NetherNetConstants.encryptDiscoveryPacket(packetData, capLength);
         } catch (Exception e) {
             throw new RuntimeException("Failed to encrypt discovery packet", e);
         } finally {

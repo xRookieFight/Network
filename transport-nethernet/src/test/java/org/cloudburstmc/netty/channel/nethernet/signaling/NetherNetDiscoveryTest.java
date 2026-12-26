@@ -20,6 +20,8 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import org.cloudburstmc.netty.channel.nethernet.NetherNetConstants;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.BindException;
 import java.net.DatagramPacket;
@@ -163,66 +165,101 @@ public class NetherNetDiscoveryTest {
         }
     }
 
-    @Test
-    void aReliablePeerGetsOversizedSignalsUnwrapped() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {1096, 1097, 1124, 1140})
+    void aReliableSignalDeclaresItsActualOuterLength(int length) throws Exception {
         NetherNetDiscovery server = new NetherNetDiscovery(1);
         InetAddress loopback = InetAddress.getLoopbackAddress();
         try (DatagramSocket peer = new DatagramSocket(new InetSocketAddress(loopback, 0))) {
             peer.setSoTimeout(5000);
             server.bind(new InetSocketAddress(loopback, 0));
-            InetSocketAddress peerAddress = (InetSocketAddress) peer.getLocalSocketAddress();
+            announceReliablePeer(server, peer);
 
-            // Announce the peer with a normal reliable Ping and wait for its acknowledgement.
-            ByteBuf ping = Unpooled.buffer();
-            byte[] datagram;
+            // Use multibyte text to distinguish UTF-8 bytes from character count.
+            String signal = "é".repeat(length / 2) + (length % 2 == 0 ? "" : "a");
+            server.sendSignal((InetSocketAddress) peer.getLocalSocketAddress(), 2, signal);
+            ByteBuf wrapped = receiveDiscoveryPacket(peer);
             try {
-                ping.writeShortLE(NetherNetConstants.ID_DISCOVERY_RELIABLE).writeLongLE(2)
-                        .writeBoolean(true).writeZero(7);
-                ping.writeLongLE(1).writeLongLE(3).writeLongLE(1);
-                ping.writeShortLE(2 + 2 + 8 + 8 + 8 + 4 + 4);
-                ping.writeShortLE(NetherNetConstants.ID_DISCOVERY_MESSAGE).writeLongLE(2)
-                        .writeBoolean(true).writeZero(7);
-                ping.writeLongLE(1).writeIntLE(4).writeCharSequence("Ping", StandardCharsets.UTF_8);
-                datagram = NetherNetConstants.encryptDiscoveryPacket(ping);
+                int declared = wrapped.getUnsignedShortLE(wrapped.readerIndex() - 2);
+                assertEquals(76 + length, declared);
+                assertEquals(wrapped.readableBytes() + 2, declared);
+                assertEquals(NetherNetConstants.ID_DISCOVERY_RELIABLE, wrapped.readUnsignedShortLE());
+                assertEquals(1, wrapped.readLongLE());
+                assertTrue(wrapped.readBoolean());
+                wrapped.skipBytes(7);
+                assertEquals(2, wrapped.readLongLE());
+                wrapped.skipBytes(8 + 8); // nonce and sequence
+                assertEquals(32 + length, wrapped.readUnsignedShortLE());
+                assertEquals(NetherNetConstants.ID_DISCOVERY_MESSAGE, wrapped.readUnsignedShortLE());
+                assertEquals(1, wrapped.readLongLE());
+                assertTrue(wrapped.readBoolean());
+                wrapped.skipBytes(7);
+                assertEquals(2, wrapped.readLongLE());
+                assertEquals(length, wrapped.readIntLE());
+                assertEquals(length, wrapped.readableBytes());
+                assertEquals(signal, wrapped.toString(StandardCharsets.UTF_8));
             } finally {
-                ping.release();
+                wrapped.release();
             }
-            peer.send(new DatagramPacket(datagram, datagram.length, server.localAddress()));
-            ByteBuf ack = receiveDiscoveryPacket(peer);
-            try {
-                assertEquals(NetherNetConstants.ID_DISCOVERY_ACKNOWLEDGEMENT, ack.readUnsignedShortLE());
-            } finally {
-                ack.release();
-            }
+        } finally {
+            server.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1141, 1600})
+    void aReliablePeerGetsOversizedSignalsUnwrapped(int length) throws Exception {
+        NetherNetDiscovery server = new NetherNetDiscovery(1);
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (DatagramSocket peer = new DatagramSocket(new InetSocketAddress(loopback, 0))) {
+            peer.setSoTimeout(5000);
+            server.bind(new InetSocketAddress(loopback, 0));
+            announceReliablePeer(server, peer);
 
             int limit = NetherNetDiscovery.MAX_DECLARED_SIGNAL_LENGTH;
-            // Use multibyte text so the test distinguishes UTF-8 bytes from character count.
-            String atLimit = "é".repeat(limit / 2);
-            String overLimit = atLimit + "a";
-            server.sendSignal(peerAddress, 2, overLimit);
-
+            String signal = "é".repeat(length / 2) + (length % 2 == 0 ? "" : "a");
+            server.sendSignal((InetSocketAddress) peer.getLocalSocketAddress(), 2, signal);
             ByteBuf plain = receiveDiscoveryPacket(peer);
             try {
+                assertEquals(1172, plain.getUnsignedShortLE(plain.readerIndex() - 2));
                 assertEquals(NetherNetConstants.ID_DISCOVERY_MESSAGE, plain.readUnsignedShortLE());
                 assertEquals(1, plain.readLongLE());
                 assertTrue(plain.readBoolean(), "the header flag should still be set");
                 plain.skipBytes(7);
                 assertEquals(2, plain.readLongLE());
                 assertEquals(limit, plain.readIntLE());
-                assertEquals(overLimit, plain.toString(StandardCharsets.UTF_8));
+                assertEquals(length, plain.readableBytes());
+                assertEquals(signal, plain.toString(StandardCharsets.UTF_8));
             } finally {
                 plain.release();
             }
-
-            server.sendSignal(peerAddress, 2, atLimit);
-            ByteBuf wrapped = receiveDiscoveryPacket(peer);
-            try {
-                assertEquals(NetherNetConstants.ID_DISCOVERY_RELIABLE, wrapped.readUnsignedShortLE());
-            } finally {
-                wrapped.release();
-            }
         } finally {
             server.close();
+        }
+    }
+
+    private static void announceReliablePeer(NetherNetDiscovery server, DatagramSocket peer) throws Exception {
+        // Announce the peer with a normal reliable Ping and wait for its acknowledgement.
+        ByteBuf ping = Unpooled.buffer();
+        byte[] datagram;
+        try {
+            ping.writeShortLE(NetherNetConstants.ID_DISCOVERY_RELIABLE).writeLongLE(2)
+                    .writeBoolean(true).writeZero(7);
+            ping.writeLongLE(1).writeLongLE(3).writeLongLE(1);
+            ping.writeShortLE(2 + 2 + 8 + 8 + 8 + 4 + 4);
+            ping.writeShortLE(NetherNetConstants.ID_DISCOVERY_MESSAGE).writeLongLE(2)
+                    .writeBoolean(true).writeZero(7);
+            ping.writeLongLE(1).writeIntLE(4).writeCharSequence("Ping", StandardCharsets.UTF_8);
+            datagram = NetherNetConstants.encryptDiscoveryPacket(ping);
+        } finally {
+            ping.release();
+        }
+        peer.send(new DatagramPacket(datagram, datagram.length, server.localAddress()));
+        ByteBuf ack = receiveDiscoveryPacket(peer);
+        try {
+            assertEquals(NetherNetConstants.ID_DISCOVERY_ACKNOWLEDGEMENT, ack.readUnsignedShortLE());
+        } finally {
+            ack.release();
         }
     }
 
